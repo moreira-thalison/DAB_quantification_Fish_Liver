@@ -1,0 +1,512 @@
+---
+title: "IHC DAB Quantification Analysis"
+author: "Thalison Moreira (Refactored)"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+# ==============================================================================
+# 1. SETUP & LIBRARIES
+# ==============================================================================
+# Load all necessary libraries once
+suppressPackageStartupMessages({
+  library(readr)
+  library(tidyverse)  # Includes dplyr, ggplot2, tidyr, stringr
+  library(scales)
+  library(emmeans)
+  library(multcomp)
+  library(multcompView)
+  library(lme4)
+  library(lmerTest)
+  library(ggdist)     # For raincloud plots
+  library(FSA)        # For Dunn test
+})
+
+# ==============================================================================
+# 2. CONSTANTS & THEMES
+# ==============================================================================
+# Define Group Levels and Colors globally to avoid repetition
+GROUP_LEVELS <- c("A", "B", "C", "D", "E")
+GROUP_COLORS <- setNames(
+  c("#4E79A7", "#59A14F", "#F28E2B", "#E15759", "#B07AA1"),
+  GROUP_LEVELS
+)
+
+# Define a consistent theme for publication-quality plots
+theme_pub <- function(base_size = 15) {
+  theme_classic(base_size = base_size) +
+    theme(
+      legend.position = "none",
+      axis.title = element_text(face = "bold"),
+      axis.text.x = element_text(face = "bold"),
+      plot.title = element_text(face = "bold", hjust = 0.5),
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold")
+    )
+}
+
+# ==============================================================================
+# 3. HELPER FUNCTIONS
+# ==============================================================================
+
+#' Parse Image IDs to extract metadata
+#' @param df Dataframe containing an 'Image' column
+#' @return Dataframe with added columns: grp, animal, region, type
+parse_image_ids <- function(df) {
+  df %>%
+    mutate(
+      id     = str_extract(Image, "^[^_]+"),                  # e.g., A1Xc
+      grp    = str_extract(id, "^[A-E]"),                     # Group: A-E
+      animal = as.integer(str_extract(id, "(?<=^[A-E])\\d+")),# Animal ID
+      region = str_extract(id, "[XYZ]"),                      # Region: X, Y, Z
+      type   = str_extract(id, "[cv]$")                       # Type: c (control), v (test)
+    ) %>%
+    filter(!is.na(grp), !is.na(animal), !is.na(region), type %in% c("c", "v")) %>%
+    mutate(
+      grp = factor(grp, levels = GROUP_LEVELS),
+      # Create unique identifiers
+      animal_id = factor(paste0(grp, "_", animal)),
+      region_id = factor(paste0(grp, "_", animal, "_", region))
+    )
+}
+
+#' Generate Letter Groupings from Pairwise P-values
+#' @param p_adj Named vector of p-values (names like "A-B")
+#' @param levels The levels of the grouping factor
+#' @return Dataframe with group letters
+generate_letters <- function(p_adj, levels) {
+  letters <- multcompView::multcompLetters(p_adj)$Letters
+  tibble(
+    grp = factor(names(letters), levels = levels),
+    sig = unname(letters)
+  )
+}
+```
+
+## 1. Data Import and Preprocessing
+
+Reads the merged CSV, extracts metadata, and calculates initial quality control statistics (Mean/SD/Median per group).
+
+```{r import_data}
+# Define path (adjust if necessary)
+file_path <- "../../../../../../Volumes/SSDthalis/Jobs/Victoria_ICB/Tables_DAB/DAB_merged.csv"
+
+if (!file.exists(file_path)) {
+  stop("Data file not found: ", file_path)
+}
+
+DAB <- read_csv(file_path, col_names = TRUE, show_col_types = FALSE)
+
+# Basic Cleanup & Group Statistics
+DAB_preprocessed <- DAB %>%
+  # Extract basic group info for QC stats
+  mutate(
+    Group_QC = str_extract(Image, "^[^_]+"),
+    Rep      = as.integer(str_extract(Image, "(?<=_)\\d+"))
+  ) %>%
+  group_by(Group_QC) %>%
+  mutate(
+    # Calculate group-level stats for QC
+    STD_area_per_group    = sd(Area, na.rm = TRUE),
+    Mean_area_per_group   = mean(Area, na.rm = TRUE),
+    Median_area_per_group = median(Area, na.rm = TRUE),
+    
+    std_IntDen_per_group    = sd(RawIntDen, na.rm = TRUE),
+    mean_IntDen_per_group   = mean(RawIntDen, na.rm = TRUE),
+    median_IntDen_per_group = median(RawIntDen, na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  rename(percent_Area = `%Area`)
+
+glimpse(DAB_preprocessed)
+```
+
+## 2. Aggregation & Normalization
+
+1.  **Technical Replicates**: Median aggregation within (Group, Animal, Region, Type).
+2.  **Normalization**: Calculate $V/C$ (Ratio) and $V - C$ (Difference) per region.
+3.  **Animal Level**: Additional aggregation summarizing regions ($X,Y,Z \rightarrow 1$ value) for conservative analysis.
+
+```{r process_levels}
+# 1. Parse Metadata
+DAB_parsed <- parse_image_ids(DAB_preprocessed)
+
+# 2. Aggregate Technical Replicates (Median)
+DAB_region_level <- DAB_parsed %>%
+  group_by(grp, animal_id, region, type) %>%
+  summarise(
+    Area_val         = median(Area, na.rm = TRUE),
+    RawIntDen_val    = median(RawIntDen, na.rm = TRUE),
+    percent_Area_val = median(percent_Area, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# 3. Calculate Region-Level Normalizations (V/C and V-C)
+DAB_normalized_region <- DAB_region_level %>%
+  pivot_wider(
+    names_from  = type,
+    values_from = c(Area_val, RawIntDen_val, percent_Area_val),
+    names_sep   = "_"
+  ) %>%
+  mutate(
+    # Ratio (V/C)
+    Area_VC         = Area_val_v / Area_val_c,
+    RawIntDen_VC    = RawIntDen_val_v / RawIntDen_val_c,
+    percent_Area_VC = percent_Area_val_v / percent_Area_val_c,
+    
+    # Difference (V - C)
+    Area_VminusC         = Area_val_v - Area_val_c,
+    RawIntDen_VminusC    = RawIntDen_val_v - RawIntDen_val_c,
+    percent_Area_VminusC = percent_Area_val_v - percent_Area_val_c
+  ) %>%
+  # Filter regions where calculation was possible
+  filter(!is.na(Area_val_v) & !is.na(Area_val_c))
+
+# 4. Animal-Level Aggregation (Subject Means of Region Ratios)
+DAB_animal_level <- DAB_normalized_region %>%
+  group_by(grp, animal_id) %>%
+  summarise(
+    Area_VC_animal         = mean(Area_VC, na.rm = TRUE),
+    RawIntDen_VC_animal    = mean(RawIntDen_VC, na.rm = TRUE),
+    percent_Area_VC_animal = mean(percent_Area_VC, na.rm = TRUE),
+    n_regions = n(),
+    .groups = "drop"
+  )
+```
+
+## 3. Statistical Analysis Functions
+
+Modular functions to handle the statistical testing and result formatting.
+
+```{r stat_functions}
+#' Run Kruskal-Wallis + Dunn (Animal Level)
+#' @param df Dataframe
+#' @param var_name Variable to test
+run_kruskal_dunn <- function(df, var_name) {
+  formula <- as.formula(paste(var_name, "~ grp"))
+  
+  # Check if we have enough groups
+  if (n_distinct(df$grp) < 2) return(NULL)
+  
+  # Dunn Test with BH correction
+  dunn_res <- FSA::dunnTest(formula, data = df, method = "bh")$res
+  
+  # Format p-values for multcompLetters
+  # Comparison comes as "A - B", we need strictly "A-B" for logic matching if spaces differ
+  p_vec <- dunn_res$P.adj
+  names(p_vec) <- gsub("\\s+", "", dunn_res$Comparison)
+  
+  letters_df <- generate_letters(p_vec, GROUP_LEVELS)
+  return(letters_df)
+}
+
+#' Run Mixed Model + Tukey (Region Level)
+#' @param df Dataframe
+#' @param var_name Variable to test
+run_lmm_tukey <- function(df, var_name) {
+  formula <- as.formula(paste(var_name, "~ grp + (1 | animal_id)"))
+  
+  # Fit Model
+  mod <- lmer(formula, data = df)
+  
+  # EMMeans + Tukey
+  em <- emmeans(mod, ~ grp)
+  
+  # Use multcomp::cld explicitly and ensure robust character handling
+  # We convert .group to character before trimws to avoid factor issues
+  cld_res <- multcomp::cld(em, Letters = base::letters, adjust = "tukey") %>%
+    as.data.frame() %>%
+    dplyr::rename(grp = grp, sig = .group) %>%
+    dplyr::mutate(sig = trimws(as.character(sig))) %>%
+    dplyr::select(grp, sig)
+    
+  return(list(model = mod, letters = cld_res))
+}
+```
+
+## 4. Plotting Functions
+
+A unified plotting function for Violins and Rainclouds.
+
+```{r plot_function}
+#' Generate Publication Plot (Violin or Raincloud)
+#' @param df Dataframe
+#' @param x_var Group variable
+#' @param y_var dependent variable
+#' @param letters_df Dataframe with columns 'grp' and 'sig'
+#' @param type "violin" or "raincloud"
+#' @param title Title of the plot
+#' @param ylab Y-axis label
+plot_distribution <- function(df, x_var, y_var, letters_df, type = "violin", title, ylab) {
+  
+  # Calculate position for letters (10% above max value)
+  max_y <- max(df[[y_var]], na.rm = TRUE)
+  min_y <- min(df[[y_var]], na.rm = TRUE)
+  range_y <- max_y - min_y
+  y_pos <- max_y + (0.10 * ifelse(range_y == 0, 1, range_y))
+  
+  # Join letters with position
+  letters_plot <- letters_df %>%
+    mutate(y = y_pos)
+  
+  p <- ggplot(df, aes(x = .data[[x_var]], y = .data[[y_var]], fill = .data[[x_var]]))
+  
+  if (type == "raincloud") {
+    p <- p +
+      ggdist::stat_halfeye(
+        adjust = 1.2, width = 0.65, .width = 0, justification = -0.25,
+        alpha = 0.75, color = "black", linewidth = 0.35
+      ) +
+      geom_boxplot(
+        width = 0.18, outlier.shape = NA, alpha = 0.60,
+        color = "black", linewidth = 0.35
+      )
+  } else {
+    # Standard Violin
+    p <- p +
+      geom_violin(trim = FALSE, alpha = 0.70, color = "black", linewidth = 0.4)
+  }
+  
+  # Jitter points (common to both)
+   p <- p + geom_jitter(
+   data = df,
+   aes(x = .data[[x_var]], y = .data[[y_var]]),
+   inherit.aes = FALSE,
+   width = 0.08, height = 0,
+   size = 3, alpha = 0.85,
+   color = "black")+
+    # Median point
+    stat_summary(
+      fun = median, geom = "point", size = 3.5, shape = 21,
+      fill = "white", color = "black"
+    ) +
+    # Letters
+    geom_text(
+      data = letters_plot, aes(x = grp, y = y, label = sig),
+      inherit.aes = FALSE, size = 5, fontface = "bold", vjust = 0
+    ) +
+    scale_y_log10() +
+    scale_fill_manual(values = GROUP_COLORS, drop = FALSE) +
+    labs(title = title, x = "Group", y = ylab) +
+    theme_pub() +
+    coord_cartesian(clip = "off") # Prevent letters from being clipped
+    
+  return(p)
+}
+```
+
+## 5. Execution Loops
+
+### A. Animal-Level Analysis (Kruskal-Wallis)
+
+```{r animal_analysis, message=FALSE, warning=FALSE}
+vars_animal <- c(
+  "Area_VC_animal"         = "Relative Area (V/C)",
+  "RawIntDen_VC_animal"    = "Relative RawIntDen (V/C)",
+  "percent_Area_VC_animal" = "Relative %Area (V/C)"
+)
+
+for (v in names(vars_animal)) {
+  # Prepare Data
+  df_curr <- DAB_animal_level %>% filter(!is.na(.data[[v]]))
+  
+  # Run Stats
+  letters <- run_kruskal_dunn(df_curr, v)
+  
+  if (!is.null(letters)) {
+    # Plot
+    p <- plot_distribution(
+      df_curr, "grp", v, letters, 
+      type = "violin", 
+      title = paste0(vars_animal[v], "\n(Animal Level - Kruskal-Wallis + Dunn)"),
+      ylab  = vars_animal[v]
+    )
+    
+    print(p)
+    ggsave(paste0("Plots/Animal_Level_", v, ".png"), p, width = 7.5, height = 6, dpi = 600, bg="white")
+  }
+}
+```
+
+### B. Region-Level Analysis (Mixed Models - V minus C)
+
+```{r region_analysis_diff, message=FALSE, warning=FALSE}
+vars_region_diff <- c(
+  "Area_VminusC"         = "Difference Area (V - C)",
+  "RawIntDen_VminusC"    = "Difference RawIntDen (V - C)",
+  "percent_Area_VminusC" = "Difference %Area (V - C)"
+)
+
+for (v in names(vars_region_diff)) {
+  # Prepare Data
+  df_curr <- DAB_normalized_region %>% 
+    filter(!is.na(.data[[v]])) %>%
+    mutate(value = .data[[v]]) # Helper for plotting function generic name if needed, but we use .data[[v]]
+  
+  # Run Stats
+  res <- run_lmm_tukey(df_curr, v)
+  
+  # Plot (Violin)
+  p <- plot_distribution(
+    df_curr, "grp", v, res$letters, 
+    type = "violin", 
+    title = paste0(vars_region_diff[v], "\n(Region Level - LMM + Sidak)"),
+    ylab  = vars_region_diff[v]
+  )
+  
+  print(p)
+  ggsave(paste0("Plots/Region_LMM_", v, ".png"), p, width = 7.5, height = 6, dpi = 600, bg="white")
+}
+```
+
+### C. Region-Level Analysis (Raincloud Plots - V/C Ratio)
+
+```{r region_analysis_ratio, message=FALSE, warning=FALSE}
+vars_region_ratio <- c(
+  "Area_VC"         = "Ratio Area (V/C)",
+  "RawIntDen_VC"    = "Ratio RawIntDen (V/C)",
+  "percent_Area_VC" = "Ratio %Area (V/C)"
+)
+
+for (v in names(vars_region_ratio)) {
+  # Robust numeric conversion (handling commas if any)
+  df_curr <- DAB_normalized_region %>%
+    mutate(val_clean = suppressWarnings(as.numeric(gsub(",", ".", as.character(.data[[v]]))))) %>%
+    filter(!is.na(val_clean), is.finite(val_clean)) 
+  
+  # Run Stats
+  res <- run_lmm_tukey(df_curr, "val_clean")
+  
+  # Plot (Raincloud)
+  p <- plot_distribution(
+    df_curr, "grp", "val_clean", res$letters, 
+    type = "raincloud", 
+    title = paste0(vars_region_ratio[v], "\n(Region Level - LMM + Raincloud)"),
+    ylab  = vars_region_ratio[v]
+  )
+  
+  print(p)
+  # Create directory if needed
+  if(!dir.exists("Plots")) dir.create("Plots")
+  ggsave(paste0("Plots/Region_Raincloud_", v, ".png"), p, width = 7.5, height = 6, dpi = 600, bg="white")
+}
+```
+
+## 6. Raw Data Visualization (V vs C)
+
+Visualizing the raw signal comparison to ensure background (C) is consistently lower than signal (V).
+
+```{r viz_raw}
+# Prepare Long Format for V/C comparison
+# DAB_region_level is already long by 'type' (c/v), but wide by metric (Area, RawIntDen, etc.)
+# We just need to pivot the metrics.
+DAB_raw_long <- DAB_region_level %>%
+  pivot_longer(
+    cols = c(Area_val, RawIntDen_val, percent_Area_val),
+    names_to = "metric",
+    values_to = "value"
+  ) %>%
+  mutate(
+    # Clean metric names (remove _val suffix)
+    metric = str_remove(metric, "_val"),
+    # Standardize Type to Uppercase C/V
+    type = factor(toupper(type), levels = c("C", "V")),
+    # Create interaction for plotting colors
+    grp_type = interaction(grp, type, sep = "_")
+  )
+
+# Define User-Specified Colors for Raw Plot (c=control, v=test)
+cores_type2_grp <- c(
+  A_c = "#6BAED6", A_v = "#2171B5",
+  B_c = "#74C476", B_v = "#238B45",
+  C_c = "#FDAE6B", C_v = "#E6550D",
+  D_c = "#9E9AC8", D_v = "#54278F",
+  E_c = "#FC9272", E_v = "#CB181D"
+)
+
+# NOTE: This plot is complex and specific, so we keep it custom rather than using the generic function
+metrics <- unique(DAB_raw_long$metric)
+
+for (m in metrics) {
+  df_sub <- DAB_raw_long %>% 
+    filter(metric == m) %>%
+    # Ensure type is lowercase to match the color palette keys (A_c, A_v)
+    mutate(
+      type = factor(tolower(as.character(type)), levels = c("c", "v")),
+      grp_type = interaction(grp, type, sep = "_")
+    ) %>%
+    filter(!is.na(value), is.finite(value))
+  
+  # --- Statistical Analysis (Mixed Model for Layout 2-way) ---
+  # Model: val ~ Group * Type + (1|Animal)
+  # We want to see differences between V and C within groups, and between groups
+  f <- as.formula("value ~ grp * type + (1 | animal_id)")
+  mod <- lmer(f, data = df_sub)
+  
+  # Post-hoc: Compare all 10 combinations (Group x Type)
+  em <- emmeans(mod, ~ grp * type)
+  
+  # Letters (Compact Letter Display)
+  cld_df <- multcomp::cld(em, Letters = base::letters, adjust = "sidak") %>%
+    as.data.frame() %>%
+    dplyr::mutate(
+      grp = grp,
+      type = type,
+      sig = trimws(as.character(.group)),
+      # Create matching interaction key for joining/plotting if needed
+      grp_type = interaction(grp, type, sep = "_")
+    )
+  
+  # Calculate Y positions for letters (10% above max of each violin)
+  ypos_df <- df_sub %>%
+    group_by(grp_type) %>%
+    summarise(
+      y = max(value, na.rm = TRUE), 
+      grp = first(grp), # Keep for x-axis
+      .groups = "drop"
+    )
+  
+  # Global max range for consistent padding calculation
+  range_Global <- diff(range(df_sub$value, na.rm = TRUE))
+  ypad <- 0.10 * ifelse(range_Global == 0, 1, range_Global)
+  
+  letters_plot <- left_join(ypos_df, cld_df, by = "grp_type") %>%
+    mutate(y = y + ypad)
+  
+  # --- Plotting ---
+  p <- ggplot(df_sub, aes(x = grp, y = value, fill = grp_type)) +
+    geom_violin(
+      position = position_dodge(width = 0.8),
+      alpha = 0.7, color = "black", trim = FALSE,
+      scale = "width", adjust = 1.2
+    ) +
+    geom_jitter(aes(x = grp, y=value)) +
+    stat_summary(
+      fun = median, geom = "point", shape = 21, fill = "white", size = 2,
+      position = position_dodge(width = 0.8)
+    ) +
+    # Add Letters
+    geom_text(
+      data = letters_plot,
+      aes(x = grp.x, y = y, label = sig, group = type), # group=type ensures alignment with dodged violins
+      position = position_dodge(width = 0.8),
+      size = 4, fontface = "bold", vjust = 0,
+      inherit.aes = FALSE
+    ) +
+    labs(
+      title = paste0("Raw Data Comparison (V vs C) - ", m),
+      subtitle = "Letters indicate significance (LMM: val ~ grp*type + (1|animal), Sidak)",
+      x = "Group", y = "log10(Raw Value)"
+    ) +
+    scale_fill_manual(values = cores_type2_grp) + 
+    # Log scale often helps visualize raw intensity differences, removing if not desired or problematic with 0 vals
+    scale_y_log10() + 
+    theme_pub() +
+    theme(legend.position = "right", legend.title = element_blank()) +
+    coord_cartesian(clip = "off")
+  
+  print(p)
+  ggsave(paste0("Plots/Raw_Comparison_", m, ".png"), p, width = 16, height = 8, dpi = 600, bg="white")
+}
+```
